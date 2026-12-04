@@ -1,0 +1,23 @@
+name: build-rom
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/stephane-d/sgdk:latest
+      options: --user root
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          mkdir -p src res inc
+          cp main.c src/
+          cp resources.res *.png res/
+          make -f /sgdk/makefile.gen
+          cp out/rom.bin riverraid.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: riverraid-rom
+          path: riverraid.md
