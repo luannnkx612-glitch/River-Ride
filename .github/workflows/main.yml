@@ -13,8 +13,8 @@ jobs:
       - name: Build
         run: |
           mkdir -p src res inc
-          cp main.c src/
-          cp resources.res *.png res/
+          mv main.c src/
+          mv resources.res *.png res/
           make -f /sgdk/makefile.gen
           cp out/rom.bin riverraid.md
       - uses: actions/upload-artifact@v4
