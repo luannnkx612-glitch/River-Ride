@@ -18,6 +18,7 @@
 #define BRIDGE_GAP   96
 #define FUEL_MAX     255
 #define START_LIVES  3
+#define EXTRA_LIFE   10000
 
 /* tile indexes inside bg_tiles */
 enum { T_WATER, T_WAVE, T_GRASS, T_GRASS2, T_BANK_L, T_BANK_R, T_BR_HI, T_BR_LO };
@@ -30,6 +31,9 @@ typedef struct { u8 t; s16 x, y; Sprite *spr; } Boom;
 
 /* ---- world ---- */
 static u8  bL[32], bR[32];          /* water columns [bL, bR) per world row */
+static u8  iLa[32], iRa[32];        /* island columns [iL, iR) per world row (0 = none) */
+static u8  islandRows, islandW;
+static u32 lastEntRow;
 static s8  dirL, dirR;
 static u8  curL, curR;
 static u32 dist, lastK;
@@ -51,7 +55,50 @@ static s16 px;
 static u16 deadTimer, fuel, fuelTick, frame, prevPad;
 static u32 score;
 static u8  lives, level;
-static u32 shownScore = 0xFFFFFFFF;
+static u32 hiScore, nextLife;
+static u32 shownScore, shownHi;
+static u8  shownLives, shownLevel, shownFuel;
+
+/* ---- tiny PSG sound engine (3 tone channels, no resources needed) ---- */
+typedef struct { u8 t, tmax; u16 f; s16 df; } Sfx;
+static Sfx sfx[3];
+
+static void sfxPlay(u8 ch, u16 f, s16 df, u8 t)
+{
+    sfx[ch].f = f; sfx[ch].df = df; sfx[ch].t = sfx[ch].tmax = t;
+    PSG_setFrequency(ch, f);
+    PSG_setEnvelope(ch, 2);
+}
+
+static void sfxUpdate(void)
+{
+    for (u8 ch = 0; ch < 3; ch++) {
+        if (!sfx[ch].t) continue;
+        if (--sfx[ch].t == 0) { PSG_setEnvelope(ch, 15); continue; }
+        s32 nf = (s32)sfx[ch].f + sfx[ch].df;
+        if (nf < 120) nf = 120;
+        sfx[ch].f = (u16)nf;
+        PSG_setFrequency(ch, sfx[ch].f);
+        PSG_setEnvelope(ch, 2 + (13 * (sfx[ch].tmax - sfx[ch].t)) / sfx[ch].tmax);
+    }
+}
+
+#define SFX_SHOOT()  sfxPlay(0, 1800, -90, 9)
+#define SFX_BOOM()   sfxPlay(1, 600, -25, 22)
+#define SFX_DIE()    sfxPlay(1, 500, -8, 50)
+#define SFX_FUEL()   sfxPlay(2, 900, 40, 4)
+#define SFX_LOW()    sfxPlay(2, 500, 0, 6)
+#define SFX_LIFE()   sfxPlay(2, 700, 60, 20)
+
+static void addScore(u32 n)
+{
+    score += n;
+    if (score >= nextLife) {
+        nextLife += EXTRA_LIFE;
+        if (lives < 9) lives++;
+        SFX_LIFE();
+    }
+}
 
 static u16 rnd(u16 n) { return random() % n; }
 
@@ -101,12 +148,14 @@ static void drawRow(u32 w, u8 mode)   /* mode 0 river, 1 bridge low row, 2 bridg
     u8 i = w & 31;
     u16 pr = (27u - w) & 31u;
     s16 l = bL[i], r = bR[i];
+    s16 il = iLa[i], ir = iRa[i];
 
     for (s16 c = 0; c < 40; c++) {
         u16 t;
         if (mode && c >= l - 2 && c <= r + 2) t = (mode == 1) ? T_BR_LO : T_BR_HI;
         else if (c < l - 1)  t = ((((u32)c * 7) + w * 5) % 5 == 0) ? T_GRASS2 : T_GRASS;
         else if (c == l - 1) t = T_BANK_L;
+        else if (c < r && c >= il && c < ir) t = (c == il) ? T_BANK_R : (c == ir - 1) ? T_BANK_L : T_GRASS;
         else if (c < r)      t = ((((u32)c * 13) + w * 7) % 11 == 0) ? T_WAVE : T_WATER;
         else if (c == r)     t = T_BANK_R;
         else                 t = ((((u32)c * 3) + w * 11) % 5 == 0) ? T_GRASS2 : T_GRASS;
@@ -141,11 +190,12 @@ static void spawnEnt(u8 type, u32 w)
     if (!e->spr) return;
     SPR_setVisibility(e->spr, AUTO_FAST);
     e->type = type;
+    lastEntRow = w;
     e->x  = minx + rnd(maxx - minx);
     e->wy = (s32)w * 8;
     e->vx = 0;
     if (type != E_FUEL) {
-        s16 sp = 1 + (level >= 3);
+        s16 sp = 1 + (level >= 3) + (level >= 7);
         e->vx = rnd(2) ? sp : -sp;
     }
 }
@@ -171,6 +221,7 @@ static void makeRow(u32 w)
     if (bridgeStage == 1) {               /* upper half of a bridge */
         bL[i] = bL[(w - 1) & 31];
         bR[i] = bR[(w - 1) & 31];
+        iLa[i] = iRa[i] = 0;
         drawRow(w, 2);
         bridgeStage = 0;
         return;
@@ -179,8 +230,10 @@ static void makeRow(u32 w)
     evolveBounds(w);
     bL[i] = curL;
     bR[i] = curR;
+    iLa[i] = iRa[i] = 0;
 
     if (spawnOn && w >= nextBridge) {
+        islandRows = 0;
         for (u8 b = 0; b < MAX_BRIDGE; b++) {
             if (!bridges[b].on) {
                 bridges[b].on = 1; bridges[b].alive = 1; bridges[b].w0 = w;
@@ -194,15 +247,26 @@ static void makeRow(u32 w)
         return;
     }
 
+    /* islands: only in the open river, never next to an enemy or a bridge */
+    if (islandRows) {
+        u8 c = (curL + curR) / 2;
+        islandRows--;
+        iLa[i] = c - islandW / 2;
+        iRa[i] = iLa[i] + islandW;
+    } else if (spawnOn && w >= 60 && (w - lastEntRow) > 4 && (nextBridge - w) > 40 && rnd(14) == 0) {
+        islandRows = 10 + rnd(14);
+        islandW = 3 + rnd(3);
+    }
+
     drawRow(w, 0);
 
-    if (spawnOn && w >= 45 && (nextBridge - w) > 6 && (w - lastBridgeW) > 6) {
+    if (spawnOn && !islandRows && w >= 45 && (nextBridge - w) > 6 && (w - lastBridgeW) > 6) {
         if (w >= nextFuelRow) {
             spawnEnt(E_FUEL, w);
             nextFuelRow = w + 30 + rnd(25);
         } else if (w >= nextEnemyRow) {
             spawnEnt(rnd(2) ? E_SHIP : E_HELI, w);
-            nextEnemyRow = w + 3 + rnd(8 - (level > 4 ? 4 : level));
+            nextEnemyRow = w + 3 + rnd(10 - (level > 6 ? 6 : level));
         }
     }
 }
@@ -226,6 +290,8 @@ static void resetWorld(void)
     bridgeStage = 0;
     nextBridge = 100; lastBridgeW = 0;
     nextEnemyRow = 50; nextFuelRow = 60;
+    islandRows = 0; lastEntRow = 0;
+    for (u8 k = 0; k < 32; k++) iLa[k] = iRa[k] = 0;
     for (u32 w = 0; w < 32; w++) makeRow(w);
     VDP_setVerticalScroll(BG_B, 0);
 }
@@ -233,23 +299,51 @@ static void resetWorld(void)
 /* ------------------------------------------------------------------ */
 /* HUD                                                                 */
 /* ------------------------------------------------------------------ */
+static void hudInvalidate(void)
+{
+    shownScore = shownHi = 0xFFFFFFFF;
+    shownLives = shownLevel = shownFuel = 255;
+}
+
 static void drawHud(void)
 {
     char buf[12];
+    u32 hi = (score > hiScore) ? score : hiScore;
+
     if (shownScore != score) {
         shownScore = score;
         VDP_drawText("SCORE", 1, 0);
         uintToStr(score, buf, 6);
         VDP_drawText(buf, 7, 0);
     }
-    VDP_drawText("LIVES", 30, 0);
-    uintToStr(lives, buf, 1);
-    VDP_drawText(buf, 36, 0);
-
-    char bar[20] = "FUEL [..........]";
-    u16 n = (fuel * 10) / (FUEL_MAX + 1);
-    for (u16 i = 0; i < n; i++) bar[6 + i] = '#';
-    VDP_drawText(bar, 1, 27);
+    if (shownHi != hi) {
+        shownHi = hi;
+        VDP_drawText("HI", 15, 0);
+        uintToStr(hi, buf, 6);
+        VDP_drawText(buf, 18, 0);
+    }
+    if (shownLevel != level) {
+        shownLevel = level;
+        VDP_drawText("LV", 26, 0);
+        uintToStr(level + 1, buf, 2);
+        VDP_drawText(buf, 29, 0);
+    }
+    if (shownLives != lives) {
+        shownLives = lives;
+        VDP_drawText("LIVES", 32, 0);
+        uintToStr(lives, buf, 1);
+        VDP_drawText(buf, 38, 0);
+    }
+    u8 n = (u8)((fuel * 10) / (FUEL_MAX + 1));
+    if (shownFuel != n) {
+        shownFuel = n;
+        char bar[20] = "FUEL [..........]";
+        for (u8 i = 0; i < n; i++) bar[6 + i] = '#';
+        VDP_drawText(bar, 1, 27);
+    }
+    /* low fuel warning */
+    if (state == ST_PLAY && fuel < 64 && (frame & 16)) VDP_drawText("LOW FUEL", 16, 2);
+    else VDP_clearTextArea(16, 2, 8, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -259,6 +353,7 @@ static void killPlayer(void)
 {
     if (state != ST_PLAY) return;
     addBoom(px, PLAYER_Y);
+    SFX_DIE();
     SPR_setVisibility(sprPlayer, HIDDEN);
     bulletOn = 0;
     SPR_setVisibility(sprBullet, HIDDEN);
@@ -274,6 +369,7 @@ static void respawn(void)
     u32 w = (dist + 223 - (PLAYER_Y + 8)) >> 3;
     px = ((bL[w & 31] + bR[w & 31]) * 4) - 8;
     fuel = FUEL_MAX;
+    shownFuel = 255;
     invuln = 150;
     state = ST_PLAY;
     SPR_setVisibility(sprPlayer, VISIBLE);
@@ -287,7 +383,8 @@ static void destroyBridge(Bridge *b, s16 x, s16 y)
     addBoom(x - 24, y);
     addBoom(x, y);
     addBoom(x + 24, y);
-    score += 500;
+    SFX_BOOM();
+    addScore(500);
 }
 
 static void playLogic(void)
@@ -317,6 +414,7 @@ static void playLogic(void)
         bulletX = px + 4;
         bulletY = PLAYER_Y - 6;
         SPR_setVisibility(sprBullet, VISIBLE);
+        SFX_SHOOT();
     }
 
     scroll(curSpeed);
@@ -327,6 +425,7 @@ static void playLogic(void)
         if (fuel) fuel--;
     }
     if (fuel == 0) { killPlayer(); return; }
+    if (fuel < 64 && (frame & 31) == 0) SFX_LOW();
 
     /* banks */
     u32 wA = (dist + 223 - PLAYER_Y) >> 3;
@@ -344,6 +443,15 @@ static void playLogic(void)
         } else { killPlayer(); return; }
     }
 
+    /* islands */
+    for (u32 w = wB; w <= wA; w++) {
+        u8 k = w & 31;
+        if (iRa[k] > iLa[k] && px + 13 > iLa[k] * 8 && px + 3 < iRa[k] * 8) {
+            if (invuln) px = (px + 8 < (iLa[k] + iRa[k]) * 4) ? iLa[k] * 8 - 13 : iRa[k] * 8 - 3;
+            else { killPlayer(); return; }
+        }
+    }
+
     /* bullet */
     if (bulletOn) {
         bulletY -= 6;
@@ -357,7 +465,7 @@ static void playLogic(void)
         if (!br->on) continue;
         s16 sy = screenY((s32)br->w0 * 8, 16);
         if (sy >= 224) {                  /* passed */
-            if (br->alive == 0 || invuln) level++;
+            level++;
             br->on = 0;
             continue;
         }
@@ -392,7 +500,8 @@ static void playLogic(void)
 
         if (bulletOn && overlap(bulletX + 2, bulletY, 4, 8, e->x, sy, e->w, e->h)) {
             addBoom(e->x + e->w / 2 - 8, sy + e->h / 2 - 8);
-            score += (e->type == E_SHIP) ? 30 : (e->type == E_HELI) ? 60 : 80;
+            addScore((e->type == E_SHIP) ? 30 : (e->type == E_HELI) ? 60 : 80);
+            SFX_BOOM();
             killEnt(e);
             bulletOn = 0;
             SPR_setVisibility(sprBullet, HIDDEN);
@@ -402,6 +511,7 @@ static void playLogic(void)
             if (e->type == E_FUEL) {
                 fuel += 4;
                 if (fuel > FUEL_MAX) fuel = FUEL_MAX;
+                if ((frame & 3) == 0) SFX_FUEL();
             } else if (!invuln) {
                 killPlayer();
                 return;
@@ -431,6 +541,12 @@ static void showTitle(void)
     VDP_drawText("MEGA DRIVE EDITION", 11, 10);
     VDP_drawText("PRESS START", 14, 16);
     VDP_drawText("A/B/C FIRE   UP/DOWN SPEED", 7, 20);
+    if (hiScore) {
+        char hb[12];
+        VDP_drawText("HI-SCORE", 13, 13);
+        uintToStr(hiScore, hb, 6);
+        VDP_drawText(hb, 22, 13);
+    }
     state = ST_TITLE;
 }
 
@@ -439,8 +555,8 @@ static void startGame(void)
     VDP_clearPlane(BG_A, TRUE);
     setRandomSeed(frame ^ 0x5A5A);
     spawnOn = 1;
-    score = 0; lives = START_LIVES; level = 0;
-    shownScore = 0xFFFFFFFF;
+    score = 0; lives = START_LIVES; level = 0; nextLife = EXTRA_LIFE;
+    hudInvalidate();
     paused = 0; bulletOn = 0; fuelTick = 0;
     resetWorld();
     state = ST_DEAD;      /* respawn() flips it to ST_PLAY */
@@ -462,6 +578,7 @@ int main(bool hardReset)
     for (u8 i = 0; i < MAX_ENT; i++) { ents[i].type = E_NONE; ents[i].spr = NULL; }
     for (u8 i = 0; i < MAX_BOOM; i++) booms[i].spr = NULL;
 
+    for (u8 ch = 0; ch < 3; ch++) PSG_setEnvelope(ch, 15);
     showTitle();
 
     while (TRUE) {
@@ -486,6 +603,7 @@ int main(bool hardReset)
             if (deadTimer && --deadTimer == 0) {
                 if (lives == 0) {
                     state = ST_OVER;
+                    if (score > hiScore) hiScore = score;
                     VDP_drawText("GAME OVER", 15, 13);
                     VDP_drawText("PRESS START", 14, 15);
                 } else respawn();
@@ -503,6 +621,7 @@ int main(bool hardReset)
 
         if (state == ST_PLAY) updateBooms();
 
+        sfxUpdate();
         SPR_update();
         SYS_doVBlankProcess();
     }
